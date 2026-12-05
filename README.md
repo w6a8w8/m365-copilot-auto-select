@@ -21,7 +21,7 @@ A lightweight userscript that automatically selects your preferred model and foc
 ## Installation
 
 1. Install a userscript manager such as [Violentmonkey](https://violentmonkey.github.io/) (recommended) or [Tampermonkey](https://www.tampermonkey.net/).
-2. [**Install M365 Copilot Auto Select**](https://raw.githubusercontent.com/w6a8w8/m365-copilot-model-auto-selector/main/m365-copilot-auto-select.user.js) (click the link and confirm installation in your extension).
+2. [**Install M365 Copilot Auto Select**](https://raw.githubusercontent.com/w6a8w8/m365-copilot-auto-select/main/m365-copilot-auto-select.user.js) (click the link and confirm installation in your extension).
 3. Open Microsoft 365 Copilot—the script runs automatically and checks for updates via GitHub.
 
 ## Configuration
@@ -43,14 +43,14 @@ When selecting **Configure model**, provide two values matching your Copilot UI 
 
 1. **Model menu path:** Enter the menu label as shown in Copilot. Separate submenu levels with `|`.
    - Single-level example: `Think deeper`
-   - Nested submenu example: `GPT | GPT 5.6 Think deeper`
-2. **Collapsed switcher label:** Enter the text displayed on the switcher button once that model is active (e.g., `Think deeper` or `GPT 5.6 Think`).
+   - Nested submenu example: `GPT | GPT-6` or `GPT | GPT-6.2 Sol`
+2. **Collapsed switcher label:** Enter the text displayed on the switcher button once that model is active (e.g., `Think deeper`, `GPT-6`, or `GPT-6.2 Sol`).
 
 ## Troubleshooting
 
-- **Model isn't switching:** Open **Configure model** and verify the labels match your Copilot UI language and exact menu wording.
+- **Model isn't switching:** Open **Configure model** and verify the labels match your Copilot UI language and exact menu wording. Grayed-out or disabled menu items (for example, models disabled by your organization or out of credits) cannot be selected automatically.
 - **Need more details:** Enable **Debug logging** from the userscript menu, reload Copilot, and check `[M365 Copilot Auto Select]` logs in the browser console (`F12`).
-- **UI changed after a Microsoft update:** Please [open an issue](https://github.com/w6a8w8/m365-copilot-model-auto-selector/issues) with your Copilot URL, UI language, and console logs.
+- **UI changed after a Microsoft update:** Please [open an issue](https://github.com/w6a8w8/m365-copilot-auto-select/issues) with your Copilot URL, UI language, and console logs.
 
 ## License
 

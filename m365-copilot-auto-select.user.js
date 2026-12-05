@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         M365 Copilot Auto Select
 // @namespace    https://github.com/w6a8w8
-// @version      1.8.7
+// @version      1.8.8
 // @description  Automatically select your preferred model and focus the prompt input in Microsoft 365 Copilot.
 // @author       w6a8w8
 // @license      MIT
@@ -23,6 +23,7 @@
   "use strict";
   if (window.top !== window.self) return;
 
+  const VERSION = "1.8.8";
   const STORAGE_KEY = "m365_copilot_auto_select_cfg_v1";
   const DEFAULTS = Object.freeze({
     modelPath: ["Think deeper"],
@@ -33,12 +34,14 @@
   });
 
   const SWITCHER_TIMEOUT_MS = 20000;
+  const REVERT_GUARD_MS = 3500;
+  const MAX_REVERT_RETRIES = 2;
   const SUPPORTED_URL_PREFIXES = [
     "https://copilot.cloud.microsoft/",
     "https://m365.cloud.microsoft/chat",
   ];
   const NEW_CHAT_BTN_SELECTOR =
-    '[data-testid*="new-chat" i], [data-test-id*="new-chat" i], [aria-label*="New chat" i], [title*="New chat" i], [aria-label*="Nový chat" i], [title*="Nový chat" i], [aria-label*="Neuer Chat" i], [title*="Neuer Chat" i]';
+    '[data-testid*="new-chat" i], [data-test-id*="new-chat" i], [data-testid*="newChat" i], [aria-label*="New chat" i], [title*="New chat" i], [aria-label*="Nový chat" i], [title*="Nový chat" i], [aria-label*="Nová konverzace" i], [title*="Nová konverzace" i], [aria-label*="Neuer Chat" i], [title*="Neuer Chat" i], [aria-label*="Nouveau chat" i], [aria-label*="Nouvelle conversation" i], [aria-label*="Nuevo chat" i]';
   const EXPLICIT_SWITCHER_SELECTOR =
     '#gptModeSwitcher, [id*="ModeSwitcher" i], [id*="ModelSelector" i], button[aria-label*="Model Selector" i], [role="button"][aria-label*="Model Selector" i], [data-testid*="model-selector" i], [data-testid*="modelSelector" i], [data-testid*="modeSwitcher" i]';
   const SWITCHER_SELECTOR =
@@ -51,12 +54,14 @@
     'form, [role="form"], [class*="chat"], [class*="input"], [class*="composer"]';
   const SEND_BUTTON_SELECTOR =
     'button[aria-label*="Send" i], button[title*="Send" i], button[aria-label*="Odeslat" i], button[title*="Odeslat" i], button[data-testid*="send" i]';
+  const SEMANTIC_MENU_SELECTOR = '[role="menu"], [role="listbox"]';
   const MENU_ROOT_SELECTOR =
-    '[role="menu"], [role="listbox"], [data-tabster*="mover"], [class*="popover"], [class*="menu"], :popover-open';
+    '[role="menu"], [role="listbox"], .fui-MenuPopover, [class*="MenuPopover"], :popover-open';
+  const FORBIDDEN_MENU_ANCESTOR_SELECTOR = 'nav, aside, [role="navigation"]';
+  const ROLE_MENU_ITEM_SELECTOR =
+    '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"]';
   const MENU_ITEM_SELECTOR =
     '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"], button';
-  const PARENT_MENU_ITEM_SELECTOR =
-    '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"]';
   const CHECKMARK_SELECTOR =
     'svg[data-testid*="check"], [data-icon-name*="Check"], [aria-label="Selected" i]';
   const TAKEOVER_PICKER_SELECTOR = `${EXPLICIT_SWITCHER_SELECTOR}, ${SWITCHER_SELECTOR}, ${MENU_ROOT_SELECTOR}`;
@@ -91,8 +96,9 @@
   ];
 
   const RE_WS = /\s+/g;
+  const RE_VERSION_DOT = /(\p{N})\.(?=\p{N})/gu;
   const RE_DASHES = /[\u2010-\u2015\u2212-]/g;
-  const RE_NON_ALNUM = /[^\p{L}\p{N}]+/gu;
+  const RE_NON_ALNUM = /[^\p{L}\p{N}\u0000]+/gu;
   const RE_DIACRITICS = /[\u0300-\u036f]/g;
   const MENU_IDS = {
     configure: "m365-cas-configure",
@@ -162,10 +168,74 @@
   const asciiFold = (s) => norm(s).normalize("NFD").replace(RE_DIACRITICS, "");
   const comparable = (s) =>
     norm(s)
+      .replace(RE_VERSION_DOT, "$1\u0000")
       .replace(RE_DASHES, " ")
       .replace(RE_NON_ALNUM, " ")
+      .replace(/\u0000/g, ".")
       .replace(RE_WS, " ")
       .trim();
+
+  function getSearchRoots() {
+    const roots = [document];
+    const rootEl = document.body || document.documentElement;
+    if (!rootEl) return roots;
+    const stack = [rootEl];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (node.shadowRoot) {
+        roots.push(node.shadowRoot);
+        stack.push(node.shadowRoot);
+      }
+      const children = node.children;
+      if (children) {
+        for (let i = children.length - 1; i >= 0; i--) {
+          stack.push(children[i]);
+        }
+      }
+    }
+    return roots;
+  }
+
+  function queryAllDeep(selector) {
+    const results = [];
+    for (const root of getSearchRoots()) {
+      for (const el of root.querySelectorAll(selector)) {
+        results.push(el);
+      }
+    }
+    return results;
+  }
+
+  function getDeepActiveElement() {
+    let active = document.activeElement;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+      active = active.shadowRoot.activeElement;
+    }
+    return active;
+  }
+
+  function eventMatchesSelector(event, selector) {
+    const path =
+      typeof event.composedPath === "function"
+        ? event.composedPath()
+        : [event.target];
+    for (const node of path) {
+      if (node instanceof Element && node.matches(selector)) return node;
+    }
+    return null;
+  }
+
+  function getSpacedText(el) {
+    if (!el) return "";
+    const parts = [];
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const val = node.nodeValue && node.nodeValue.trim();
+      if (val) parts.push(val);
+    }
+    return norm(parts.join(" "));
+  }
 
   function isVisible(el) {
     if (!el || !el.isConnected) return false;
@@ -192,47 +262,170 @@
     );
   }
 
-  function safeClick(el, { hover = false } = {}) {
+  function getElementCenter(el) {
+    const rect = el.getBoundingClientRect();
+    return {
+      clientX: Math.round(rect.left + rect.width / 2),
+      clientY: Math.round(rect.top + rect.height / 2),
+    };
+  }
+
+  function hoverElement(el) {
     if (!el) return false;
     try {
       el.scrollIntoView({ block: "nearest", inline: "nearest" });
       if (typeof el.focus === "function") el.focus({ preventScroll: true });
 
-      const opts = {
+      const { clientX, clientY } = getElementCenter(el);
+      const ptrBubbling = {
         bubbles: true,
         cancelable: true,
         composed: true,
+        clientX,
+        clientY,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
         button: 0,
       };
-      if (hover) {
-        if (typeof PointerEvent === "function") {
-          el.dispatchEvent(new PointerEvent("pointerenter", opts));
-        }
-        el.dispatchEvent(new MouseEvent("mouseenter", opts));
-      }
+      const ptrNonBubbling = {
+        bubbles: false,
+        cancelable: false,
+        composed: false,
+        clientX,
+        clientY,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        button: 0,
+      };
+      const mouseBubbling = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX,
+        clientY,
+        button: 0,
+      };
+      const mouseNonBubbling = {
+        bubbles: false,
+        cancelable: false,
+        composed: false,
+        clientX,
+        clientY,
+        button: 0,
+      };
+
       if (typeof PointerEvent === "function") {
-        el.dispatchEvent(new PointerEvent("pointerover", opts));
-        el.dispatchEvent(new PointerEvent("pointerdown", opts));
+        el.dispatchEvent(new PointerEvent("pointerover", ptrBubbling));
+        el.dispatchEvent(new PointerEvent("pointerenter", ptrNonBubbling));
       }
-      el.dispatchEvent(new MouseEvent("mouseover", opts));
-      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      el.dispatchEvent(new MouseEvent("mouseover", mouseBubbling));
+      el.dispatchEvent(new MouseEvent("mouseenter", mouseNonBubbling));
       if (typeof PointerEvent === "function") {
-        el.dispatchEvent(new PointerEvent("pointerup", opts));
+        el.dispatchEvent(new PointerEvent("pointermove", ptrBubbling));
       }
-      el.dispatchEvent(new MouseEvent("mouseup", opts));
-      el.click();
+      el.dispatchEvent(new MouseEvent("mousemove", mouseBubbling));
       return true;
     } catch (err) {
-      log("Click failed:", err);
+      log("Hover failed:", err);
       return false;
     }
   }
 
-  function dispatchEscape() {
-    const target =
-      document.activeElement && document.activeElement !== document.body
-        ? document.activeElement
-        : document.body || document.documentElement;
+  function pressElement(el, { skipClickIfExpanded = false } = {}) {
+    if (!el) return false;
+    try {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+
+      const { clientX, clientY } = getElementCenter(el);
+      const ptrDown = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX,
+        clientY,
+        pointerId: 1,
+        pointerType: "mouse",
+        isPrimary: true,
+        button: 0,
+        buttons: 1,
+      };
+      const ptrUp = { ...ptrDown, buttons: 0 };
+      const mouseDown = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX,
+        clientY,
+        button: 0,
+        buttons: 1,
+      };
+      const mouseUp = { ...mouseDown, buttons: 0 };
+
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(new PointerEvent("pointerover", ptrUp));
+        el.dispatchEvent(new PointerEvent("pointerdown", ptrDown));
+      }
+      el.dispatchEvent(new MouseEvent("mouseover", mouseUp));
+      el.dispatchEvent(new MouseEvent("mousedown", mouseDown));
+      if (typeof PointerEvent === "function") {
+        el.dispatchEvent(new PointerEvent("pointerup", ptrUp));
+      }
+      el.dispatchEvent(new MouseEvent("mouseup", mouseUp));
+      if (
+        !(skipClickIfExpanded && el.getAttribute("aria-expanded") === "true")
+      ) {
+        el.click();
+      }
+      return true;
+    } catch (err) {
+      log("Press failed:", err);
+      return false;
+    }
+  }
+
+  async function activateMenuTrigger(el, checkOpened, signal) {
+    if (!el || signal?.aborted) return false;
+    try {
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (typeof el.focus === "function") el.focus({ preventScroll: true });
+      el.click();
+    } catch (err) {
+      log("Trigger click failed:", err);
+      return false;
+    }
+
+    const opened = await waitFor(checkOpened, {
+      timeout: 250,
+      pollInterval: 50,
+      signal,
+    });
+    if (opened || signal?.aborted) return true;
+    if (el.isConnected && el.getAttribute("aria-expanded") !== "true") {
+      return pressElement(el, { skipClickIfExpanded: true });
+    }
+    return true;
+  }
+
+  async function activateFinalItem(el, signal) {
+    if (!el || signal?.aborted) return false;
+    hoverElement(el);
+    try {
+      el.click();
+    } catch (err) {
+      log("Item click failed:", err);
+      return false;
+    }
+    await sleep(120, signal);
+    if (!signal?.aborted && el.isConnected && isVisible(el)) {
+      return pressElement(el);
+    }
+    return true;
+  }
+
+  function closeOpenMenus(switcher = null) {
     const init = {
       key: "Escape",
       code: "Escape",
@@ -242,8 +435,21 @@
       cancelable: true,
       composed: true,
     };
-    target.dispatchEvent(new KeyboardEvent("keydown", init));
-    target.dispatchEvent(new KeyboardEvent("keyup", init));
+    const openMenus = getOpenMenus();
+    const targets = [
+      ...openMenus.slice().reverse(),
+      getDeepActiveElement(),
+      switcher,
+      document.body || document.documentElement,
+    ].filter(Boolean);
+    const seen = new Set();
+    for (const target of targets) {
+      if (seen.has(target) || !target.isConnected) continue;
+      seen.add(target);
+      target.dispatchEvent(new KeyboardEvent("keydown", init));
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      if (getOpenMenus().length === 0) break;
+    }
   }
 
   function sleep(ms, signal) {
@@ -268,7 +474,7 @@
       root,
       timeout = 10000,
       attributes = true,
-      pollInterval = 100,
+      pollInterval = 80,
       signal,
     } = {},
   ) {
@@ -283,7 +489,13 @@
       let pollTimer = null;
       let timer = null;
 
-      const rawRoots = Array.isArray(root) ? root : [root];
+      const rawRoots = root
+        ? Array.isArray(root)
+          ? root
+          : [root]
+        : getSearchRoots().map((r) =>
+            r === document ? document.body || document.documentElement : r,
+          );
       const targets = rawRoots.filter((n) => n && n.isConnected);
       if (targets.length === 0) {
         const fallback = document.body || document.documentElement;
@@ -352,7 +564,7 @@
     if (!switcher) return "";
     return norm(
       [
-        switcher.textContent,
+        getSpacedText(switcher),
         switcher.getAttribute("aria-label"),
         switcher.getAttribute("title"),
       ]
@@ -406,8 +618,8 @@
     }
 
     // 4. Language-independent fallback: text-labeled popup button inside the prompt composer
-    const promptEl = root === document ? findPromptField() : null;
-    if (promptEl) {
+    const promptEl = findPromptField();
+    if (promptEl && promptEl.getRootNode() === root) {
       let container = promptEl.parentElement;
       for (
         let depth = 0;
@@ -416,7 +628,7 @@
       ) {
         for (const el of container.querySelectorAll(SWITCHER_SELECTOR)) {
           if (!isUsableSwitcher(el)) continue;
-          if (!norm(el.textContent)) continue;
+          if (!getSpacedText(el)) continue;
           if (!RE_NON_SWITCHER_BUTTON.test(asciiFold(getSwitcherText(el)))) {
             return el;
           }
@@ -428,43 +640,23 @@
   }
 
   function findSwitcherButton(expectedLabel = "", modelPath = []) {
-    const inLightDom = findSwitcherInRoot(document, expectedLabel, modelPath);
-    if (inLightDom) return inLightDom;
-
-    // Fallback: inspect open shadow roots only when light DOM lookup fails
-    const rootEl = document.body || document.documentElement;
-    if (!rootEl) return null;
-    const stack = [rootEl];
-    while (stack.length > 0) {
-      const node = stack.pop();
-      for (const child of node.children) {
-        if (child.shadowRoot) {
-          const found = findSwitcherInRoot(
-            child.shadowRoot,
-            expectedLabel,
-            modelPath,
-          );
-          if (found) return found;
-          stack.push(child.shadowRoot);
-        }
-        if (child.children.length > 0) stack.push(child);
-      }
+    for (const root of getSearchRoots()) {
+      const found = findSwitcherInRoot(root, expectedLabel, modelPath);
+      if (found) return found;
     }
     return null;
   }
 
   function logSwitcherDiagnostics() {
     if (!debugEnabled) return;
-    const byIdNodes = [...document.querySelectorAll("#gptModeSwitcher")].map(
-      (el) => ({
-        visible: isVisible(el),
-        disabled: Boolean(
-          el.disabled || el.getAttribute("aria-disabled") === "true",
-        ),
-        text: getSwitcherText(el),
-      }),
-    );
-    const popupBtns = [...document.querySelectorAll(SWITCHER_SELECTOR)]
+    const byIdNodes = queryAllDeep("#gptModeSwitcher").map((el) => ({
+      visible: isVisible(el),
+      disabled: Boolean(
+        el.disabled || el.getAttribute("aria-disabled") === "true",
+      ),
+      text: getSwitcherText(el),
+    }));
+    const popupBtns = queryAllDeep(SWITCHER_SELECTOR)
       .filter(isVisible)
       .slice(0, 12)
       .map((el) => ({
@@ -483,14 +675,17 @@
 
   function logMenuDiagnostics(context) {
     if (!debugEnabled) return;
-    const menus = getOpenMenus().map((menu) =>
-      getMenuItems(menu).map((item) =>
-        norm(
-          item.getAttribute("aria-label") || item.innerText || item.textContent,
-        ),
-      ),
-    );
-    log(`Menu diagnostics (${context}):`, menus);
+    const summary = getOpenMenus()
+      .map((menu, idx) => {
+        const items = getMenuItems(menu).map(
+          (item) =>
+            getSpacedText(item) ||
+            norm(item.getAttribute("aria-label") || item.getAttribute("title")),
+        );
+        return `#${idx + 1}: [${items.join(" | ")}]`;
+      })
+      .join(" ; ");
+    log(`Menu diagnostics (${context}): ${summary || "(none)"}`);
   }
 
   function isConfiguredModelActive(switcher, targetLabel) {
@@ -498,21 +693,35 @@
     const expected = comparable(targetLabel);
     if (!expected) return false;
 
-    const visibleText = comparable(switcher.textContent);
-    if (visibleText) {
-      return visibleText === expected || visibleText.startsWith(`${expected} `);
+    const visibleCandidates = [getSpacedText(switcher)];
+    for (const child of switcher.children || []) {
+      if (child.getAttribute("aria-hidden") === "true") continue;
+      const t = getSpacedText(child);
+      if (t) visibleCandidates.push(t);
+    }
+    for (const raw of visibleCandidates) {
+      const text = comparable(raw);
+      if (text && (text === expected || text.startsWith(`${expected} `))) {
+        return true;
+      }
     }
 
-    const fallbackText = comparable(
-      [switcher.getAttribute("aria-label"), switcher.getAttribute("title")]
-        .filter(Boolean)
-        .join(" "),
-    );
-    return (
-      fallbackText === expected ||
-      fallbackText.startsWith(`${expected} `) ||
-      fallbackText.endsWith(` ${expected}`)
-    );
+    const attrCandidates = [
+      switcher.getAttribute("aria-label"),
+      switcher.getAttribute("title"),
+    ];
+    for (const raw of attrCandidates) {
+      const text = comparable(raw);
+      if (
+        text &&
+        (text === expected ||
+          text.startsWith(`${expected} `) ||
+          text.endsWith(` ${expected}`))
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function isEligiblePrompt(el) {
@@ -544,7 +753,7 @@
 
   function findPromptField() {
     const valid = [];
-    for (const el of document.querySelectorAll(PROMPT_FIELD_SELECTOR)) {
+    for (const el of queryAllDeep(PROMPT_FIELD_SELECTOR)) {
       if (isEligiblePrompt(el) && isVisible(el)) valid.push(el);
     }
     if (valid.length <= 1) return valid[0] || null;
@@ -568,60 +777,117 @@
   }
 
   function getOpenMenus() {
-    const menus = [];
-    for (const el of document.querySelectorAll(MENU_ROOT_SELECTOR)) {
-      if (isVisible(el) && el.querySelector(MENU_ITEM_SELECTOR)) {
-        menus.push(el);
+    const candidates = [];
+    for (const el of queryAllDeep(MENU_ROOT_SELECTOR)) {
+      if (!isVisible(el)) continue;
+      if (el.closest(FORBIDDEN_MENU_ANCESTOR_SELECTOR)) continue;
+      const isSemantic = el.matches(SEMANTIC_MENU_SELECTOR);
+      const itemSel = isSemantic ? ROLE_MENU_ITEM_SELECTOR : MENU_ITEM_SELECTOR;
+      if (el.querySelector(itemSel)) {
+        candidates.push(el);
       }
     }
-    return menus;
+    return candidates.filter(
+      (el) =>
+        el.matches(SEMANTIC_MENU_SELECTOR) ||
+        !candidates.some((other) => other !== el && el.contains(other)),
+    );
   }
 
   function getMenuItems(menu) {
     if (!menu) return [];
+    const isSemantic = menu.matches(SEMANTIC_MENU_SELECTOR);
+    const itemSel = isSemantic ? ROLE_MENU_ITEM_SELECTOR : MENU_ITEM_SELECTOR;
     const items = [];
-    for (const item of menu.querySelectorAll(MENU_ITEM_SELECTOR)) {
+    for (const item of menu.querySelectorAll(itemSel)) {
       if (!isVisible(item)) continue;
-      const parentItem = item.parentElement?.closest(PARENT_MENU_ITEM_SELECTOR);
+      const ownerMenu = item.closest(SEMANTIC_MENU_SELECTOR);
+      if (ownerMenu && ownerMenu !== menu && menu.contains(ownerMenu)) continue;
+      const parentItem = item.parentElement?.closest(ROLE_MENU_ITEM_SELECTOR);
       if (!parentItem || parentItem === item) items.push(item);
     }
     return items;
   }
 
-  function findMenuItem(menu, label) {
+  function isItemDisabled(item) {
+    return Boolean(
+      !item ||
+      item.disabled ||
+      item.getAttribute("aria-disabled") === "true" ||
+      item.getAttribute("data-disabled") === "true",
+    );
+  }
+
+  function findMenuItem(menu, label, { allowDisabled = false } = {}) {
     const target = comparable(label);
     if (!menu || !target) return null;
 
-    let wordPrefixMatch = null;
-    let startsWithMatch = null;
-    let includesMatch = null;
+    let bestItem = null;
+    let bestScore = -1;
+    let bestDisabled = true;
 
     for (const item of getMenuItems(menu)) {
-      const rawValues = [
+      const disabled = isItemDisabled(item);
+      if (disabled && !allowDisabled) continue;
+
+      const fullValues = [
         item.getAttribute("aria-label"),
         item.getAttribute("title"),
-        item.innerText || item.textContent,
+        getSpacedText(item),
       ];
-      for (const raw of rawValues) {
+      const childValues = [];
+      for (const child of item.querySelectorAll("*")) {
+        if (child.getAttribute("aria-hidden") === "true") continue;
+        if (child.children.length === 0 || child.parentElement === item) {
+          const txt = getSpacedText(child);
+          if (txt) childValues.push(txt);
+        }
+      }
+
+      let itemScore = -1;
+      for (const raw of fullValues) {
         if (!raw) continue;
         const text = comparable(raw);
         if (!text) continue;
-        if (text === target) return item;
-        if (!wordPrefixMatch && text.startsWith(`${target} `))
-          wordPrefixMatch = item;
-        else if (!startsWithMatch && text.startsWith(target))
-          startsWithMatch = item;
-        else if (!includesMatch && text.includes(target)) includesMatch = item;
+        if (text === target) itemScore = Math.max(itemScore, 4);
+        else if (text.startsWith(`${target} `))
+          itemScore = Math.max(itemScore, 2);
+        else if (text.startsWith(target)) itemScore = Math.max(itemScore, 1);
+        else if (text.includes(target)) itemScore = Math.max(itemScore, 0);
+      }
+      for (const raw of childValues) {
+        const text = comparable(raw);
+        if (!text) continue;
+        if (text === target) itemScore = Math.max(itemScore, 3);
+        else if (text.startsWith(`${target} `))
+          itemScore = Math.max(itemScore, 2);
+      }
+
+      if (itemScore === -1) continue;
+      if (itemScore === 4 && !disabled) return item;
+      if (
+        itemScore > bestScore ||
+        (itemScore === bestScore && bestDisabled && !disabled)
+      ) {
+        bestScore = itemScore;
+        bestItem = item;
+        bestDisabled = disabled;
       }
     }
-    return wordPrefixMatch || startsWithMatch || includesMatch;
+    return bestItem;
   }
 
-  function findLatestMenuWithLabel(label, excludedMenu = null) {
+  function findLatestMenuWithLabel(
+    label,
+    { excludedMenu = null, baselineMenus = null, allowDisabled = false } = {},
+  ) {
     const menus = getOpenMenus();
     for (let i = menus.length - 1; i >= 0; i--) {
-      if (menus[i] !== excludedMenu && findMenuItem(menus[i], label)) {
-        return menus[i];
+      const menu = menus[i];
+      if (menu === excludedMenu) continue;
+      if (baselineMenus && baselineMenus.has(menu)) continue;
+      if (findMenuItem(menu, label, { allowDisabled })) {
+        return menu;
       }
     }
     return null;
@@ -663,7 +929,7 @@
       const target = isVisible(input) ? input : findPromptField();
       if (!target) return false;
 
-      const active = document.activeElement;
+      const active = getDeepActiveElement();
       if (
         !force &&
         isEditableElement(active) &&
@@ -677,17 +943,13 @@
       target.scrollIntoView({ block: "nearest", inline: "nearest" });
       if (typeof target.focus === "function")
         target.focus({ preventScroll: true });
-      if (
-        document.activeElement !== target &&
-        !target.contains(document.activeElement)
-      ) {
+      let currentActive = getDeepActiveElement();
+      if (currentActive !== target && !target.contains(currentActive)) {
         target.click();
+        currentActive = getDeepActiveElement();
       }
       placeCaretAtEnd(target);
-      return (
-        document.activeElement === target ||
-        target.contains(document.activeElement)
-      );
+      return currentActive === target || target.contains(currentActive);
     };
 
     applyFocus();
@@ -697,7 +959,8 @@
   }
 
   async function openSwitcherMenu(switcher, cfg, signal) {
-    const backoffs = [150, 350, 600];
+    const backoffs = [200, 400, 700, 1000];
+    const baselineMenus = new Set();
 
     for (let attempt = 0; attempt < backoffs.length; attempt++) {
       if (signal.aborted) return null;
@@ -711,22 +974,59 @@
         return "ALREADY_ACTIVE";
       }
 
-      const existing = findLatestMenuWithLabel(cfg.modelPath[0]);
-      if (existing) return existing;
+      const isExpanded = activeBtn.getAttribute("aria-expanded") === "true";
+      if (!isExpanded) {
+        for (const m of getOpenMenus()) baselineMenus.add(m);
+      } else {
+        const existing = findLatestMenuWithLabel(cfg.modelPath[0], {
+          baselineMenus,
+          allowDisabled: true,
+        });
+        if (existing) return { menu: existing, baselineMenus };
 
-      if (getOpenMenus().length > 0) {
-        dispatchEscape();
-        await sleep(80, signal);
+        const nonBaseline = getOpenMenus().filter((m) => !baselineMenus.has(m));
+        if (nonBaseline.length > 0) {
+          const hydrated = await waitFor(
+            () =>
+              findLatestMenuWithLabel(cfg.modelPath[0], {
+                baselineMenus,
+                allowDisabled: true,
+              }),
+            { timeout: 1200, signal },
+          );
+          if (hydrated) return { menu: hydrated, baselineMenus };
+        }
+      }
+
+      const openNonBaseline = getOpenMenus().filter(
+        (m) => !baselineMenus.has(m),
+      );
+      if (openNonBaseline.length > 0) {
+        closeOpenMenus(activeBtn);
+        await sleep(100, signal);
         if (signal.aborted) return null;
       }
 
-      if (!safeClick(activeBtn)) return null;
+      const triggered = await activateMenuTrigger(
+        activeBtn,
+        () =>
+          findLatestMenuWithLabel(cfg.modelPath[0], {
+            baselineMenus,
+            allowDisabled: true,
+          }) || (activeBtn.getAttribute("aria-expanded") === "true" ? true : null),
+        signal,
+      );
+      if (!triggered || signal.aborted) return null;
 
       const menu = await waitFor(
-        () => findLatestMenuWithLabel(cfg.modelPath[0]),
-        { timeout: 1200, signal },
+        () =>
+          findLatestMenuWithLabel(cfg.modelPath[0], {
+            baselineMenus,
+            allowDisabled: true,
+          }),
+        { timeout: 1800, signal },
       );
-      if (menu) return menu;
+      if (menu) return { menu, baselineMenus };
 
       log(
         `Switcher menu did not open for "${cfg.modelPath[0]}" (attempt ${attempt + 1}/${backoffs.length})`,
@@ -738,18 +1038,69 @@
     return null;
   }
 
-  async function openSubmenu(parentItem, previousMenu, nextLabel, signal) {
-    const findNext = () => findLatestMenuWithLabel(nextLabel, previousMenu);
+  function getMenuSignature(menu) {
+    return getMenuItems(menu)
+      .map((item) => getSpacedText(item))
+      .join("||");
+  }
 
-    if (!safeClick(parentItem, { hover: true })) return null;
-    const opened = await waitFor(findNext, { timeout: 600, signal });
-    if (opened || signal.aborted) return opened;
+  async function openSubmenu(
+    currentMenu,
+    parentLabel,
+    nextLabel,
+    baselineMenus,
+    signal,
+  ) {
+    const initialSig = getMenuSignature(currentMenu);
+    const initialParent = findMenuItem(currentMenu, parentLabel);
 
-    // Fallback for accessible submenus expecting keyboard navigation
-    if (typeof parentItem.focus === "function")
-      parentItem.focus({ preventScroll: true });
-    parentItem.dispatchEvent(
-      new KeyboardEvent("keydown", {
+    const findNext = () => {
+      const menus = getOpenMenus();
+      for (let i = menus.length - 1; i >= 0; i--) {
+        const menu = menus[i];
+        if (baselineMenus && baselineMenus.has(menu)) continue;
+        if (menu !== currentMenu) {
+          if (findMenuItem(menu, nextLabel, { allowDisabled: true })) {
+            return menu;
+          }
+        } else if (getMenuSignature(currentMenu) !== initialSig) {
+          const matched = findMenuItem(currentMenu, nextLabel, {
+            allowDisabled: true,
+          });
+          if (matched && matched !== initialParent) {
+            return currentMenu;
+          }
+        }
+      }
+      return null;
+    };
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted) return null;
+
+      let parentItem = findMenuItem(currentMenu, parentLabel);
+      if (!parentItem) {
+        const disabledParent = findMenuItem(currentMenu, parentLabel, {
+          allowDisabled: true,
+        });
+        if (disabledParent && isItemDisabled(disabledParent)) {
+          log("Submenu parent item is disabled:", parentLabel);
+        }
+        return null;
+      }
+
+      // 1. Hover + pointer/mouse move (idempotent open for Fluent UI v9 submenus)
+      hoverElement(parentItem);
+      const afterHover = await waitFor(findNext, { timeout: 450, signal });
+      if (afterHover || signal.aborted) return afterHover;
+
+      // 2. Keyboard ArrowRight (idempotent accessible submenu expansion)
+      parentItem = findMenuItem(currentMenu, parentLabel) || parentItem;
+      if (!parentItem.isConnected || isItemDisabled(parentItem)) return null;
+      if (typeof parentItem.focus === "function") {
+        parentItem.focus({ preventScroll: true });
+      }
+      const arrowInit = {
         key: "ArrowRight",
         code: "ArrowRight",
         keyCode: 39,
@@ -757,12 +1108,29 @@
         bubbles: true,
         cancelable: true,
         composed: true,
-      }),
-    );
-    return waitFor(findNext, { timeout: 3500, signal });
+      };
+      parentItem.dispatchEvent(new KeyboardEvent("keydown", arrowInit));
+      parentItem.dispatchEvent(new KeyboardEvent("keyup", arrowInit));
+      const afterArrow = await waitFor(findNext, { timeout: 650, signal });
+      if (afterArrow || signal.aborted) return afterArrow;
+
+      // 3. Click fallback (only when not already aria-expanded="true", avoiding toggle-close)
+      parentItem = findMenuItem(currentMenu, parentLabel) || parentItem;
+      if (
+        parentItem.isConnected &&
+        !isItemDisabled(parentItem) &&
+        parentItem.getAttribute("aria-expanded") !== "true"
+      ) {
+        await activateMenuTrigger(parentItem, findNext, signal);
+        const afterClick = await waitFor(findNext, { timeout: 1000, signal });
+        if (afterClick || signal.aborted) return afterClick;
+      }
+    }
+
+    return null;
   }
 
-  async function applyModelSelection(cfg, signal, isRetry = false) {
+  async function applyModelSelection(cfg, signal) {
     const switcher = await waitFor(
       () => findSwitcherButton(cfg.switcherLabel, cfg.modelPath),
       { timeout: SWITCHER_TIMEOUT_MS, signal },
@@ -770,7 +1138,7 @@
     if (!switcher || signal.aborted) {
       log("Model switcher not found");
       logSwitcherDiagnostics();
-      return false;
+      return { ok: false, confirmedActive: false, switcher: null };
     }
 
     log(
@@ -782,80 +1150,115 @@
 
     if (isConfiguredModelActive(switcher, cfg.switcherLabel)) {
       log("Already on target model:", getSwitcherText(switcher));
-      return true;
+      return { ok: true, confirmedActive: true, switcher };
     }
 
-    let currentMenu = await openSwitcherMenu(switcher, cfg, signal);
-    if (currentMenu === "ALREADY_ACTIVE") {
+    const opened = await openSwitcherMenu(switcher, cfg, signal);
+    if (opened === "ALREADY_ACTIVE") {
       log("Target model became active before opening menu");
-      return true;
+      return {
+        ok: true,
+        confirmedActive: true,
+        switcher:
+          findSwitcherButton(cfg.switcherLabel, cfg.modelPath) || switcher,
+      };
     }
-    if (!currentMenu || signal.aborted) {
+    if (!opened || signal.aborted) {
       log("Model menu did not open for:", cfg.modelPath[0]);
       logMenuDiagnostics("menu open failed");
-      return false;
+      return { ok: false, confirmedActive: false, switcher };
     }
 
+    let currentMenu = opened.menu;
+    const { baselineMenus } = opened;
+
     for (let i = 0; i < cfg.modelPath.length; i++) {
-      if (signal.aborted) return false;
+      if (signal.aborted) {
+        return { ok: false, confirmedActive: false, switcher };
+      }
       const label = cfg.modelPath[i];
       const isFinal = i === cfg.modelPath.length - 1;
 
-      const item = await waitFor(() => findMenuItem(currentMenu, label), {
-        root: currentMenu,
-        timeout: 5000,
-        signal,
-      });
+      const item = await waitFor(
+        () => findMenuItem(currentMenu, label, { allowDisabled: true }),
+        {
+          root: currentMenu,
+          timeout: 5000,
+          signal,
+        },
+      );
       if (!item || signal.aborted) {
         log(`Menu item ${i + 1}/${cfg.modelPath.length} not found:`, label);
         logMenuDiagnostics(`missing item ${label}`);
-        return false;
+        return { ok: false, confirmedActive: false, switcher };
+      }
+
+      const enabledItem = isItemDisabled(item)
+        ? findMenuItem(currentMenu, label)
+        : item;
+      if (!enabledItem) {
+        log(`Menu item is disabled: ${label}`);
+        closeOpenMenus(switcher);
+        return { ok: false, confirmedActive: false, switcher };
       }
 
       if (isFinal) {
-        if (isMenuItemSelected(item)) {
-          dispatchEscape();
+        const liveBtn =
+          findSwitcherButton(cfg.switcherLabel, cfg.modelPath) || switcher;
+        if (
+          isMenuItemSelected(enabledItem) &&
+          isConfiguredModelActive(liveBtn, cfg.switcherLabel)
+        ) {
+          closeOpenMenus(liveBtn);
           log("Final model already selected:", label);
-          return true;
+          return { ok: true, confirmedActive: true, switcher: liveBtn };
         }
-        if (!safeClick(item)) return false;
+        if (!(await activateFinalItem(enabledItem, signal))) {
+          return { ok: false, confirmedActive: false, switcher: liveBtn };
+        }
 
-        await waitFor(
+        const confirmedBtn = await waitFor(
           () => {
             const btn = findSwitcherButton(cfg.switcherLabel, cfg.modelPath);
             return isConfiguredModelActive(btn, cfg.switcherLabel) ? btn : null;
           },
           { timeout: 4000, signal },
         );
-        log("Selected model:", cfg.modelPath.join(" -> "));
-
-        // One-shot verification in case Copilot resets back to Auto right after hydration
-        if (!isRetry && !signal.aborted) {
-          await sleep(800, signal);
-          if (signal.aborted) return false;
-          const postBtn = findSwitcherButton(cfg.switcherLabel, cfg.modelPath);
-          if (postBtn && !isConfiguredModelActive(postBtn, cfg.switcherLabel)) {
-            log("Copilot reverted selection after load; retrying once...");
-            return applyModelSelection(cfg, signal, true);
-          }
+        if (confirmedBtn) {
+          log("Selected model:", cfg.modelPath.join(" -> "));
+          return {
+            ok: !signal.aborted,
+            confirmedActive: true,
+            switcher: confirmedBtn,
+          };
         }
-        return !signal.aborted;
+
+        const latestBtn = findSwitcherButton(cfg.switcherLabel, cfg.modelPath);
+        log(
+          `Switcher text after selection ("${getSwitcherText(latestBtn)}") did not match configured switcherLabel ("${cfg.switcherLabel}")`,
+        );
+        return {
+          ok: !signal.aborted,
+          confirmedActive: false,
+          switcher: latestBtn || liveBtn,
+        };
       }
 
       currentMenu = await openSubmenu(
-        item,
         currentMenu,
+        label,
         cfg.modelPath[i + 1],
+        baselineMenus,
         signal,
       );
       if (!currentMenu || signal.aborted) {
         log("Submenu did not open for:", cfg.modelPath[i + 1]);
         logMenuDiagnostics(`submenu failed for ${cfg.modelPath[i + 1]}`);
-        return false;
+        return { ok: false, confirmedActive: false, switcher };
       }
     }
 
-    return false;
+    return { ok: false, confirmedActive: false, switcher };
   }
 
   /*
@@ -869,6 +1272,108 @@
   let lastRunUrl = "";
   let waitingForVisibility = false;
   let scheduledTimer = null;
+  let revertGuardCleanup = null;
+  let revertRetryCount = 0;
+
+  function clearRevertGuard() {
+    if (revertGuardCleanup) {
+      revertGuardCleanup();
+      revertGuardCleanup = null;
+    }
+  }
+
+  function armRevertGuard(cfg, runUrl, switcher) {
+    clearRevertGuard();
+    if (!cfg.autoSelect || revertRetryCount >= MAX_REVERT_RETRIES) return;
+
+    const observeTarget =
+      (switcher && switcher.isConnected && switcher.parentElement) ||
+      (switcher && switcher.isConnected && switcher.getRootNode()) ||
+      document.body ||
+      document.documentElement;
+    if (!observeTarget) return;
+
+    let settled = false;
+    let rafId = null;
+    let timer = null;
+
+    const cleanup = () => {
+      if (settled) return;
+      settled = true;
+      obs.disconnect();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("pointerdown", onGuardTakeover, true);
+      if (revertGuardCleanup === cleanup) revertGuardCleanup = null;
+    };
+
+    const onGuardTakeover = (e) => {
+      if (!e.isTrusted) return;
+      if (
+        eventMatchesSelector(e, TAKEOVER_PICKER_SELECTOR) &&
+        !eventMatchesSelector(e, FORBIDDEN_MENU_ANCESTOR_SELECTOR)
+      ) {
+        cleanup();
+      }
+    };
+
+    const checkReverted = () => {
+      if (settled) return;
+      if (location.href !== runUrl) {
+        cleanup();
+        return;
+      }
+      if (activeController || getOpenMenus().length > 0) return;
+      const btn = findSwitcherButton(cfg.switcherLabel, cfg.modelPath);
+      if (btn && !isConfiguredModelActive(btn, cfg.switcherLabel)) {
+        cleanup();
+        revertRetryCount += 1;
+        log(
+          `Copilot reverted selection after load/reset (${revertRetryCount}/${MAX_REVERT_RETRIES}); re-selecting...`,
+        );
+        lastRunUrl = "";
+        run(true);
+      }
+    };
+
+    const obs = new MutationObserver(() => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        checkReverted();
+      });
+    });
+
+    obs.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["aria-label", "title"],
+    });
+
+    const switcherRoot = switcher?.getRootNode?.();
+    if (
+      switcherRoot &&
+      switcherRoot !== observeTarget &&
+      switcherRoot.isConnected
+    ) {
+      const rootTarget =
+        switcherRoot === document
+          ? document.body || document.documentElement
+          : switcherRoot;
+      if (rootTarget && rootTarget !== observeTarget) {
+        obs.observe(rootTarget, { childList: true, subtree: true });
+      }
+    }
+
+    document.addEventListener("pointerdown", onGuardTakeover, {
+      capture: true,
+      passive: true,
+    });
+    timer = setTimeout(cleanup, REVERT_GUARD_MS);
+    revertGuardCleanup = cleanup;
+  }
 
   const onVisibilityChange = () => {
     if (document.visibilityState === "visible") {
@@ -896,6 +1401,7 @@
       waitingForVisibility = false;
     }
 
+    clearRevertGuard();
     activeController?.abort();
     const controller = new AbortController();
     activeController = controller;
@@ -903,7 +1409,7 @@
 
     const cfg = getConfig();
     debugEnabled = cfg.debug;
-    log("Running v1.8.7:", cfg);
+    log(`Running v${VERSION}:`, cfg);
 
     // Abort immediately if the user interacts with the picker or starts typing
     const onUserTakeover = (e) => {
@@ -917,17 +1423,14 @@
           e.key === "Tab"
         )
           return;
-        if (
-          e.target instanceof Element &&
-          e.target.closest(PROMPT_FIELD_SELECTOR)
-        ) {
+        if (eventMatchesSelector(e, PROMPT_FIELD_SELECTOR)) {
           log("Aborted: user started typing");
           controller.abort();
         }
       } else if (e.type === "pointerdown") {
         if (
-          e.target instanceof Element &&
-          e.target.closest(TAKEOVER_PICKER_SELECTOR)
+          eventMatchesSelector(e, TAKEOVER_PICKER_SELECTOR) &&
+          !eventMatchesSelector(e, FORBIDDEN_MENU_ANCESTOR_SELECTOR)
         ) {
           log("Aborted: user interacted with picker");
           controller.abort();
@@ -944,16 +1447,19 @@
       passive: true,
     });
 
+    let guardSwitcher = null;
+    let shouldArmGuard = false;
+
     try {
-      let completed = true;
+      let selectionResult = { ok: true, confirmedActive: false, switcher: null };
       if (force || cfg.autoSelect) {
-        completed = await applyModelSelection(cfg, controller.signal);
+        selectionResult = await applyModelSelection(cfg, controller.signal);
         if (
-          !completed &&
+          !selectionResult.ok &&
           !controller.signal.aborted &&
           getOpenMenus().length > 0
         ) {
-          dispatchEscape();
+          closeOpenMenus(selectionResult.switcher);
         }
       }
 
@@ -961,12 +1467,20 @@
         await focusPromptField(force, controller.signal);
       }
 
-      if (completed && !controller.signal.aborted && location.href === runUrl) {
+      if (
+        selectionResult.ok &&
+        !controller.signal.aborted &&
+        location.href === runUrl
+      ) {
         lastRunUrl = runUrl;
+        if (selectionResult.confirmedActive && cfg.autoSelect) {
+          shouldArmGuard = true;
+          guardSwitcher = selectionResult.switcher;
+        }
       }
     } catch (err) {
       if (!controller.signal.aborted && getOpenMenus().length > 0)
-        dispatchEscape();
+        closeOpenMenus();
       console.error("[M365 Copilot Auto Select] Error:", err);
     } finally {
       document.removeEventListener("keydown", onUserTakeover, true);
@@ -976,9 +1490,15 @@
         activeRunUrl = "";
       }
     }
+
+    if (shouldArmGuard && location.href === runUrl) {
+      armRevertGuard(cfg, runUrl, guardSwitcher);
+    }
   }
 
   function scheduleRun(delay) {
+    clearRevertGuard();
+    revertRetryCount = 0;
     activeController?.abort();
     lastRunUrl = "";
     activeRunUrl = "";
@@ -1029,13 +1549,21 @@
 
         saveConfig({ ...current, modelPath: newPath, switcherLabel: newLabel });
         lastRunUrl = "";
+        revertRetryCount = 0;
         registerMenuCommands();
         run(true);
       },
       { id: MENU_IDS.configure },
     );
 
-    GM_registerMenuCommand("Run now", () => run(true), { id: MENU_IDS.runNow });
+    GM_registerMenuCommand(
+      "Run now",
+      () => {
+        revertRetryCount = 0;
+        run(true);
+      },
+      { id: MENU_IDS.runNow },
+    );
 
     GM_registerMenuCommand(
       `Auto-select model: ${cfg.autoSelect ? "ON" : "OFF"}`,
@@ -1064,6 +1592,7 @@
         saveConfig({ ...DEFAULTS, modelPath: [...DEFAULTS.modelPath] });
         debugEnabled = DEFAULTS.debug;
         lastRunUrl = "";
+        revertRetryCount = 0;
         registerMenuCommands();
         run(true);
       },
@@ -1087,12 +1616,19 @@
 
   registerMenuCommands();
 
-  // Zero-idle-overhead SPA route watching (with Firefox pushState click fallback)
+  // Zero-idle-overhead SPA route watching (with Firefox pushState click/keyboard fallback)
   let prevHref = location.href;
   const checkRouteChange = () => {
     if (location.href === prevHref) return;
     prevHref = location.href;
     scheduleRun(250);
+  };
+
+  const scheduleRouteFallbackChecks = () => {
+    if (nav) return;
+    setTimeout(checkRouteChange, 150);
+    setTimeout(checkRouteChange, 500);
+    setTimeout(checkRouteChange, 1200);
   };
 
   const nav =
@@ -1107,21 +1643,26 @@
   }
   window.addEventListener("popstate", checkRouteChange);
 
-  // Trigger on in-place New Chat clicks and catch SPA pushState route changes after clicks
+  // Trigger on in-place New Chat clicks and catch SPA pushState route changes
   document.addEventListener(
     "click",
     (e) => {
       if (!e.isTrusted) return;
-      if (
-        e.target instanceof Element &&
-        e.target.closest(NEW_CHAT_BTN_SELECTOR)
-      ) {
+      if (eventMatchesSelector(e, NEW_CHAT_BTN_SELECTOR)) {
         scheduleRun(250);
         return;
       }
-      if (!nav) {
-        setTimeout(checkRouteChange, 250);
-        setTimeout(checkRouteChange, 800);
+      scheduleRouteFallbackChecks();
+    },
+    { capture: true, passive: true },
+  );
+
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      if (!e.isTrusted || nav) return;
+      if (e.key === "Enter") {
+        scheduleRouteFallbackChecks();
       }
     },
     { capture: true, passive: true },
